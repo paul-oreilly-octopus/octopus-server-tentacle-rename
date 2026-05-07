@@ -142,6 +142,121 @@ $workerPoolCache  = @{}
 # Helper functions
 # -------------------------------------------------------------------
 
+function Get-HttpStatusCode {
+    # Works across Windows PowerShell 5.1 and PowerShell 7+.
+    param($ErrorRecord)
+    try { return [int]$ErrorRecord.Exception.Response.StatusCode } catch { }
+    return $null
+}
+
+function Get-RedirectLocation {
+    # Extracts the Location header from a redirect exception, cross-version.
+    param($ErrorRecord)
+    try {
+        # PowerShell 7+ (HttpResponseMessage)
+        $loc = $ErrorRecord.Exception.Response.Headers.Location
+        if ($loc) { return $loc.ToString() }
+    } catch { }
+    try {
+        # Windows PowerShell 5.1 (WebResponse)
+        $loc = $ErrorRecord.Exception.Response.GetResponseHeader('Location')
+        if ($loc) { return $loc }
+    } catch { }
+    return $null
+}
+
+function Invoke-OctopusRequest {
+    <#
+    .SYNOPSIS
+        Wraps Invoke-RestMethod to follow redirects explicitly, preserving
+        the X-Octopus-ApiKey header across http -> https transitions.
+        PowerShell's default redirect handling drops custom headers on
+        scheme changes, causing 308 loops or silent 401s.
+    #>
+    param(
+        [string]$Uri,
+        [string]$Method      = "Get",
+        [string]$Body,
+        [string]$ContentType = "application/json"
+    )
+
+    $params = @{
+        Uri     = $Uri
+        Method  = $Method
+        Headers = $headers
+    }
+    if ($Body) {
+        $params.Body        = $Body
+        $params.ContentType = $ContentType
+    }
+
+    $maxRedirects  = 5
+    $redirectCount = 0
+
+    while ($true) {
+        try {
+            return Invoke-RestMethod @params -MaximumRedirection 0
+        }
+        catch {
+            $code = Get-HttpStatusCode -ErrorRecord $_
+            $loc  = Get-RedirectLocation -ErrorRecord $_
+
+            if ($code -in @(301, 302, 307, 308) -and $loc) {
+                $redirectCount++
+                if ($redirectCount -gt $maxRedirects) {
+                    throw "Too many redirects for $Method $Uri (last location: $loc)"
+                }
+                Write-Verbose "Following HTTP $code redirect: $($params.Uri) --> $loc"
+                $params.Uri = $loc
+                continue
+            }
+
+            if ($code) {
+                throw "HTTP $code from $Method $Uri`: $_"
+            }
+            throw
+        }
+    }
+}
+
+function Invoke-ApiPreFlightCheck {
+    Write-Host "Pre-flight: checking API connectivity... " -NoNewline -ForegroundColor Cyan
+
+    try {
+        $null = Invoke-OctopusRequest -Uri "$baseApi" -Method Get
+        Write-Host "OK" -ForegroundColor Green
+    }
+    catch {
+        $code = Get-HttpStatusCode -ErrorRecord $_
+        $loc  = Get-RedirectLocation -ErrorRecord $_
+
+        Write-Host "FAILED" -ForegroundColor Red
+
+        if ($code -in @(301, 302, 307, 308)) {
+            Write-Host ""
+            Write-Host "  The server returned HTTP $code (redirect)." -ForegroundColor Yellow
+            if ($loc) {
+                $suggestedBase = $loc -replace '/api(/.*)?$', ''
+                Write-Host "  Redirect target : $loc" -ForegroundColor Yellow
+                Write-Host "  Try -OctopusUrl : $suggestedBase" -ForegroundColor Yellow
+            }
+            if ($OctopusUrl -match '^http://') {
+                Write-Host "  Hint: Your URL uses http:// — the server likely requires https://" -ForegroundColor Yellow
+            }
+            throw "Pre-flight failed: HTTP $code redirect. Update -OctopusUrl to the canonical HTTPS address and retry."
+        }
+
+        if ($code -eq 401) {
+            Write-Host "  HTTP 401 Unauthorised — check your -ApiKey." -ForegroundColor Red
+            throw "Pre-flight failed: invalid or missing API key."
+        }
+
+        Write-Host "  Error: $_" -ForegroundColor Red
+        if ($code) { Write-Host "  HTTP Status: $code" -ForegroundColor Red }
+        throw "Pre-flight check failed. Verify -OctopusUrl and -ApiKey."
+    }
+}
+
 function Get-AllPaginated {
     <#
     .SYNOPSIS
@@ -156,7 +271,7 @@ function Get-AllPaginated {
     while ($true) {
         $separator = if ($Url.Contains("?")) { "&" } else { "?" }
         $pagedUrl  = "$Url${separator}skip=$skip&take=$take"
-        $response  = Invoke-RestMethod -Uri $pagedUrl -Headers $headers -Method Get
+        $response  = Invoke-OctopusRequest -Uri $pagedUrl -Method Get
 
         foreach ($item in $response.Items) {
             $items.Add($item)
@@ -180,7 +295,7 @@ function Resolve-EnvironmentName {
 
     if (-not $environmentCache.ContainsKey($EnvironmentId)) {
         try {
-            $env = Invoke-RestMethod -Uri "$baseApi/environments/$EnvironmentId" -Headers $headers -Method Get
+            $env = Invoke-OctopusRequest -Uri "$baseApi/environments/$EnvironmentId" -Method Get
             $environmentCache[$EnvironmentId] = $env.Name
         }
         catch {
@@ -203,7 +318,7 @@ function Resolve-WorkerPoolName {
 
     if (-not $workerPoolCache.ContainsKey($PoolId)) {
         try {
-            $pool = Invoke-RestMethod -Uri "$baseApi/workerpools/$PoolId" -Headers $headers -Method Get
+            $pool = Invoke-OctopusRequest -Uri "$baseApi/workerpools/$PoolId" -Method Get
             $workerPoolCache[$PoolId] = $pool.Name
         }
         catch {
@@ -366,20 +481,20 @@ function Rename-Machines {
             $m.Name = $newName
             $body   = $m | ConvertTo-Json -Depth 10
 
-            $null = Invoke-RestMethod `
+            $null = Invoke-OctopusRequest `
                 -Uri "$baseApi/$Endpoint/$($m.Id)" `
                 -Method Put `
-                -Headers $headers `
-                -Body $body `
-                -ContentType "application/json"
+                -Body $body
 
             Write-Host "[RENAMED] " -ForegroundColor Green -NoNewline
             Write-Host "$oldName  -->  $newName" -ForegroundColor White
             $processed++
         }
         catch {
+            $code = Get-HttpStatusCode -ErrorRecord $_
             Write-Host "[ERROR]   " -ForegroundColor Red -NoNewline
-            Write-Host "$oldName ($($m.Id)): $_" -ForegroundColor White
+            $detail = if ($code) { "(HTTP $code) " } else { "" }
+            Write-Host "$oldName ($($m.Id)): $detail$_" -ForegroundColor White
             $errors++
         }
     }
@@ -415,6 +530,8 @@ if ($EmitScript) {
     Write-Output "`$headers = @{ `"X-Octopus-ApiKey`" = `"$ApiKey`" }"
     Write-Output ""
 }
+
+Invoke-ApiPreFlightCheck
 
 if ($TargetType -in @("All", "DeploymentTargets")) {
     Rename-Machines -Endpoint "machines" -Kind "machine"
